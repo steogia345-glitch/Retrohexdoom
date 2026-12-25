@@ -1,0 +1,373 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      # один и тот же ключ подписи, чтобы обновления ставились поверх
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore
+      - name: Build
+        run: |
+          set -e
+          git clone -q --depth 1 -b release-2.32.8 https://github.com/libsdl-org/SDL
+          git clone -q --depth 1 -b release-2.8.1 https://github.com/libsdl-org/SDL_mixer
+          git clone -q --depth 1 -b release-2.8.8 https://github.com/libsdl-org/SDL_image
+          git clone -q --depth 1 -b v6.3 https://github.com/bradharding/doomretro
+          cp -r SDL/android-project app-project
+          for f in Init Play:t Stop Resume SetVolume:v FirstTrack LastTrack TrackLength:t; do
+            n=${f%:*}; a=void; [ "$n" != "$f" ] && a="int x"
+            echo "int I_CDMus$n($a) { return -1; }"
+          done > cdstub.c
+          echo "void I_CDMusUpdate(void) {} void I_CDMusShutdown(void) {}" >> cdstub.c
+          # инструменты для MIDI-музыки
+          sudo apt-get update -qq && sudo apt-get install -y -qq freepats
+          mkdir -p app-project/app/src/main/assets
+          cp -rL /usr/share/midi/freepats app-project/app/src/main/assets/freepats
+          grep -v '^dir' /etc/timidity/freepats.cfg > app-project/app/src/main/assets/freepats.cfg
+
+          # Heretic и Hexen: перевод видео с SDL 1.2 на SDL2
+          unzip -qo hheretic-master.zip
+          unzip -qo hhexen-master.zip
+          cat > compat.h <<'EOF'
+          #define SDLMod SDL_Keymod
+          #define SDL_keysym SDL_Keysym
+          #define SDLK_LMETA SDLK_LGUI
+          #define SDLK_RMETA SDLK_RGUI
+          #define SDL_HWPALETTE 0
+          #define SDL_DOUBLEBUF 0
+          #define SDL_FULLSCREEN 1
+          #define SDL_GRAB_OFF 0
+          #define SDL_GRAB_ON 1
+          #define SDL_GRAB_QUERY -1
+          #define SDL_WM_GrabInput(x) (0)
+          #define SDL_WM_SetCaption(a,b) ((void)0)
+          #define SDL_WM_ToggleFullScreen(a) ((void)0)
+          #define SDL_WarpMouse(x,y) ((void)0)
+          static SDL_Window *win; static SDL_Renderer *ren; static SDL_Texture *tex; static SDL_Surface *scr;
+          static void present(void) {
+              SDL_Surface *c = SDL_ConvertSurfaceFormat(scr, SDL_PIXELFORMAT_RGB888, 0);
+              if (!c) return;
+              SDL_UpdateTexture(tex, NULL, c->pixels, c->pitch);
+              SDL_FreeSurface(c);
+              SDL_RenderClear(ren); SDL_RenderCopy(ren, tex, NULL, NULL); SDL_RenderPresent(ren);
+          }
+          static SDL_Surface *setmode(int w, int h) {
+              SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+              win = SDL_CreateWindow("game", 0, 0, w, h, SDL_WINDOW_FULLSCREEN_DESKTOP);
+              ren = SDL_CreateRenderer(win, -1, 0);
+              SDL_RenderSetLogicalSize(ren, 320, 240);
+              tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, w, h);
+              scr = SDL_CreateRGBSurfaceWithFormat(0, w, h, 8, SDL_PIXELFORMAT_INDEX8);
+              return scr;
+          }
+          #define SDL_SetVideoMode(w,h,b,f) ((void)(f), setmode(w,h))
+          #define SDL_GetVideoSurface() scr
+          #define SDL_SetColors(s,c,f,n) (SDL_SetPaletteColors((s)->format->palette,c,f,n), present())
+          #define SDL_UpdateRects(s,n,r) present()
+          EOF
+          for i in 0 1 2 3 4 5 6 7 8 9; do sed -i "1i #define SDLK_KP$i SDLK_KP_$i" compat.h; done
+          for g in hheretic-master hhexen-master; do
+            sed -i 's/#include "SDL.h"/#include "SDL.h"\n#include "compat.h"/' $g/sdl/i_sdl.c
+            cp compat.h $g/include/
+            printf '#include <stdint.h>\n#include <inttypes.h>\n#define FULLSCREEN_DEFAULT 1\n#define _DISABLE_ASM 1\n#define SHARED_DATAPATH ""\n' > $g/include/config.h
+          done
+
+          # doomretro.wad и настройки ищем в папке приложения
+          python3 - <<'EOF'
+          import re
+          p='doomretro/src/m_misc.c'
+          s=open(p,encoding='utf-8',errors='surrogateescape').read()
+          s,n=re.subn(r'(M_GetExecutableFolder\(void\)\s*\{)',r'\1\n#if defined(__ANDROID__)\n    return strdup(getenv("DOOMDIR"));\n#endif',s)
+          assert n,'M_GetExecutableFolder not found'
+          open(p,'w',encoding='utf-8',errors='surrogateescape').write(s)
+          EOF
+
+          cd app-project/app
+          cat > jni/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(game C)
+          set(R ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
+          set(BUILD_SHARED_LIBS ON)
+          foreach(o OPUS FLAC MOD WAVPACK MIDI_FLUIDSYNTH SAMPLES)
+            set(SDL2MIXER_${o} OFF CACHE BOOL "" FORCE)
+          endforeach()
+          foreach(o AVIF TIF WEBP JXL SAMPLES)
+            set(SDL2IMAGE_${o} OFF CACHE BOOL "" FORCE)
+          endforeach()
+          add_subdirectory(${R}/SDL SDL)
+          add_subdirectory(${R}/SDL_mixer mixer)
+          add_subdirectory(${R}/SDL_image image)
+          file(GLOB_RECURSE SRC ${R}/doomretro/src/*.c)
+          add_library(main SHARED ${SRC})
+          set_source_files_properties(${R}/doomretro/src/i_main.c PROPERTIES COMPILE_DEFINITIONS main=SDL_main)
+          target_include_directories(main PRIVATE ${R}/doomretro/src)
+          target_compile_options(main PRIVATE -std=gnu99 -Wno-error=implicit-function-declaration)
+          target_link_libraries(main SDL2 SDL2_mixer::SDL2_mixer SDL2_image::SDL2_image m log)
+          foreach(p heretic:hheretic hexen:hhexen)
+            string(REPLACE ":" ";" p ${p})
+            list(GET p 0 n)
+            list(GET p 1 d)
+            set(G ${R}/${d}-master)
+            file(GLOB S ${G}/base/*.c)
+            add_library(${n} SHARED ${S} ${G}/unix/i_linux.c ${G}/sdl/i_sdl.c ${G}/sdl/i_sdlmixer.c)
+            target_include_directories(${n} PRIVATE ${G}/include)
+            target_compile_definitions(${n} PRIVATE main=SDL_main)
+            target_compile_options(${n} PRIVATE -std=gnu99 -fcommon -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types)
+            target_link_libraries(${n} SDL2 SDL2_mixer::SDL2_mixer m log)
+          endforeach()
+          target_sources(hexen PRIVATE ${R}/cdstub.c)
+          EOF
+
+          cat > build.gradle <<'EOF'
+          apply plugin: 'com.android.application'
+          android {
+              namespace "ru.ports.doom"
+              compileSdk 34
+              defaultConfig {
+                  applicationId "ru.ports.doom"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "0.1"
+                  ndk { abiFilters 'arm64-v8a' }
+                  externalNativeBuild { cmake { arguments "-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=RelWithDebInfo" } }
+              }
+              externalNativeBuild { cmake { path 'jni/CMakeLists.txt' } }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:glEsVersion="0x00020000"/>
+            <application android:label="Doom Ports" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+              <activity android:name=".Launcher" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".GameActivity" android:process=":game" android:screenOrientation="sensorLandscape"
+                  android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"/>
+            </application>
+          </manifest>
+          EOF
+
+          J=src/main/java/ru/ports/doom; mkdir -p $J
+          cat > $J/Launcher.java <<'EOF'
+          package ru.ports.doom;
+          import android.app.*;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.zip.*;
+
+          public class Launcher extends Activity {
+              static final List<String> DOOM = Arrays.asList("doom2.wad","doom.wad","plutonia.wad","tnt.wad","doom1.wad");
+              public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  add(l, "Добавить WAD или zip", () -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*");
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      startActivityForResult(i, 1);
+                  });
+                  add(l, "Doom Retro", () -> pickBase("main", DOOM));
+                  add(l, "Heretic", () -> pickBase("heretic", Arrays.asList("heretic.wad")));
+                  add(l, "Hexen", () -> pickBase("hexen", Arrays.asList("hexen.wad")));
+                  setContentView(l);
+                  new Thread(() -> {
+                      try {
+                          unpack("freepats");
+                          BufferedReader r = new BufferedReader(new InputStreamReader(getAssets().open("freepats.cfg")));
+                          StringBuilder c = new StringBuilder("dir " + getFilesDir() + "/freepats\n");
+                          for (String t; (t = r.readLine()) != null; ) c.append(t).append('\n');
+                          save(new ByteArrayInputStream(c.toString().getBytes()), "timidity.cfg");
+                      } catch (IOException e) {
+                          runOnUiThread(() -> say("Музыка не распакована: " + e.getMessage()));
+                      }
+                  }).start();
+              }
+              void unpack(String p) throws IOException {
+                  String[] sub = getAssets().list(p);
+                  File out = new File(getFilesDir(), p);
+                  if (sub.length > 0) {
+                      out.mkdirs();
+                      for (String n : sub) unpack(p + "/" + n);
+                  } else if (!out.exists()) {
+                      try (InputStream in = getAssets().open(p)) { save(in, p); }
+                  }
+              }
+              void add(LinearLayout l, String t, Runnable r) {
+                  Button x = new Button(this);
+                  x.setText(t);
+                  x.setOnClickListener(v -> r.run());
+                  l.addView(x);
+              }
+              void say(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+              boolean has(String n) { return new File(getFilesDir(), n).exists(); }
+
+              void pickBase(String game, List<String> bases) {
+                  List<String> have = new ArrayList<>();
+                  for (String n : bases) if (has(n)) have.add(n);
+                  if (have.isEmpty()) { say("Сначала добавьте " + bases.get(0)); return; }
+                  if (game.equals("main") && !has("doomretro.wad")) { say("Добавьте doomretro.wad"); return; }
+                  if (have.size() == 1) { pickAddons(game, have.get(0)); return; }
+                  new AlertDialog.Builder(this).setTitle("Основной WAD")
+                      .setItems(have.toArray(new String[0]), (d, i) -> pickAddons(game, have.get(i))).show();
+              }
+              void pickAddons(String game, String base) {
+                  List<String> list = new ArrayList<>();
+                  for (String n : getFilesDir().list())
+                      if (n.endsWith(".wad") && !DOOM.contains(n) && !n.equals("heretic.wad")
+                          && !n.equals("hexen.wad") && !n.equals("doomretro.wad")) list.add(n);
+                  Collections.sort(list);
+                  boolean[] on = new boolean[list.size()];
+                  for (int i = 0; i < on.length; i++)
+                      on[i] = game.equals("main") && (list.get(i).equals("requiem.wad") || list.get(i).equals("reqmus.wad"));
+                  new AlertDialog.Builder(this).setTitle("Дополнения (можно без них)")
+                      .setMultiChoiceItems(list.toArray(new String[0]), on, (d, i, c) -> on[i] = c)
+                      .setPositiveButton("Играть", (d, w) -> {
+                          ArrayList<String> args = new ArrayList<>();
+                          String dir = getFilesDir() + "/";
+                          if (!game.equals("main")) Collections.addAll(args, "-waddir", getFilesDir().getPath());
+                          else Collections.addAll(args, "-iwad", dir + base);
+                          if (list.size() > 0) {
+                              boolean first = true;
+                              for (int i = 0; i < on.length; i++) if (on[i]) {
+                                  if (first) { args.add("-file"); first = false; }
+                                  args.add(dir + list.get(i));
+                              }
+                          }
+                          startActivity(new Intent(this, GameActivity.class)
+                              .putExtra("game", game).putExtra("args", args.toArray(new String[0])));
+                      }).show();
+              }
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK || data == null) return;
+                  Uri u = data.getData();
+                  String name = "file.zip";
+                  try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) name = c.getString(c.getColumnIndexOrThrow("_display_name"));
+                  }
+                  String file = name.toLowerCase(Locale.ROOT);
+                  say("Добавляю…");
+                  new Thread(() -> {
+                      try (InputStream in = getContentResolver().openInputStream(u)) {
+                          if (file.endsWith(".wad")) save(in, file);
+                          else {
+                              ZipInputStream z = new ZipInputStream(in);
+                              ZipEntry e;
+                              while ((e = z.getNextEntry()) != null) {
+                                  String n = new File(e.getName()).getName().toLowerCase(Locale.ROOT);
+                                  if (!e.isDirectory() && n.endsWith(".wad")) save(z, n);
+                              }
+                          }
+                          runOnUiThread(() -> say("Готово: " + file));
+                      } catch (Exception ex) {
+                          runOnUiThread(() -> say("Ошибка: " + ex.getMessage()));
+                      }
+                  }).start();
+              }
+              void save(InputStream in, String n) throws IOException {
+                  try (OutputStream o = new FileOutputStream(new File(getFilesDir(), n))) {
+                      byte[] buf = new byte[65536];
+                      int k;
+                      while ((k = in.read(buf)) > 0) o.write(buf, 0, k);
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/GameActivity.java <<'EOF'
+          package ru.ports.doom;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.*;
+          import android.widget.*;
+          import org.libsdl.app.SDLActivity;
+
+          public class GameActivity extends SDLActivity {
+              String game() { return getIntent().getStringExtra("game"); }
+              protected String[] getLibraries() {
+                  if (game().equals("main")) return new String[]{"SDL2", "SDL2_image", "SDL2_mixer", "main"};
+                  return new String[]{"SDL2", "SDL2_mixer", game()};
+              }
+              protected String[] getArguments() { return getIntent().getStringArrayExtra("args"); }
+              protected void onDestroy() { super.onDestroy(); System.exit(0); }
+              protected void onCreate(Bundle b) {
+                  try {
+                      Os.setenv("DOOMDIR", getFilesDir().getPath(), true);
+                      Os.setenv("HOME", getFilesDir().getPath(), true);
+                      Os.setenv("TIMIDITY_CFG", getFilesDir() + "/timidity.cfg", true);
+                  } catch (Exception e) { throw new RuntimeException(e); }
+                  super.onCreate(b);
+                  FrameLayout f = new FrameLayout(this);
+                  int L = Gravity.LEFT | Gravity.BOTTOM, R = Gravity.RIGHT | Gravity.BOTTOM;
+                  boolean doom = game().equals("main");
+                  key(f, "▲", doom ? KeyEvent.KEYCODE_W : KeyEvent.KEYCODE_DPAD_UP, L, 70, 130);
+                  key(f, "▼", doom ? KeyEvent.KEYCODE_S : KeyEvent.KEYCODE_DPAD_DOWN, L, 70, 10);
+                  key(f, "◀", doom ? KeyEvent.KEYCODE_A : KeyEvent.KEYCODE_COMMA, L, 5, 70);
+                  key(f, "▶", doom ? KeyEvent.KEYCODE_D : KeyEvent.KEYCODE_PERIOD, L, 135, 70);
+                  key(f, "⟲", KeyEvent.KEYCODE_DPAD_LEFT, R, 140, 10);
+                  key(f, "⟳", KeyEvent.KEYCODE_DPAD_RIGHT, R, 5, 10);
+                  key(f, "ОГОНЬ", KeyEvent.KEYCODE_CTRL_LEFT, R, 70, 80);
+                  key(f, "ДВЕРЬ", KeyEvent.KEYCODE_SPACE, R, 5, 140);
+                  key(f, "БЕГ", KeyEvent.KEYCODE_SHIFT_LEFT, L, 205, 10);
+                  int T = Gravity.LEFT | Gravity.TOP, U = Gravity.RIGHT | Gravity.TOP;
+                  key(f, "МЕНЮ", KeyEvent.KEYCODE_ESCAPE, T, 5, 5);
+                  key(f, "OK", KeyEvent.KEYCODE_ENTER, T, 70, 5);
+                  key(f, "ДА", KeyEvent.KEYCODE_Y, T, 135, 5);
+                  key(f, "КАРТА", KeyEvent.KEYCODE_TAB, U, 5, 5);
+                  int n = game().equals("hexen") ? 4 : 7;
+                  for (int i = 1; i <= n; i++)
+                      key(f, "" + i, KeyEvent.KEYCODE_0 + i, U, 5 + (n - i) * 45, 65);
+                  if (!doom) {
+                      key(f, "ПРЕДМ ◀", KeyEvent.KEYCODE_LEFT_BRACKET, U, 135, 120);
+                      key(f, "ИСП", KeyEvent.KEYCODE_ENTER, U, 70, 120);
+                      key(f, "ПРЕДМ ▶", KeyEvent.KEYCODE_RIGHT_BRACKET, U, 5, 120);
+                      key(f, "ВЗЛЁТ", KeyEvent.KEYCODE_PAGE_UP, T, 5, 70);
+                      key(f, "СПУСК", KeyEvent.KEYCODE_INSERT, T, 70, 70);
+                  }
+                  if (game().equals("hexen")) key(f, "ПРЫЖОК", KeyEvent.KEYCODE_SLASH, R, 140, 80);
+                  addContentView(f, new ViewGroup.LayoutParams(-1, -1));
+              }
+              void key(FrameLayout f, String t, int code, int g, int x, int y) {
+                  float d = getResources().getDisplayMetrics().density;
+                  TextView v = new TextView(this);
+                  v.setText(t);
+                  v.setTextColor(0xffffffff);
+                  v.setBackgroundColor(0x55000000);
+                  v.setGravity(Gravity.CENTER);
+                  v.setOnTouchListener((w, e) -> {
+                      int a = e.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) SDLActivity.onNativeKeyDown(code);
+                      if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) SDLActivity.onNativeKeyUp(code);
+                      return true;
+                  });
+                  int size = (int) ((t.matches("\\d") ? 40 : 60) * d);
+                  FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(size, t.matches("\\d") ? size : (int) (55 * d), g);
+                  int mx = (int) (x * d), my = (int) (y * d);
+                  p.setMargins(mx, my, mx, my);
+                  f.addView(v, p);
+              }
+          }
+          EOF
+
+          cd ..
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon > ../build.log 2>&1 || { tail -n 40 ../build.log; echo "===== ОШИБКИ ====="; grep -E -A3 "error:|What went wrong" ../build.log | head -n 60; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doom-ports-apk
+          path: app-project/app/build/outputs/apk/debug/*.apk
